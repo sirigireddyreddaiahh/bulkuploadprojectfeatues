@@ -8,6 +8,8 @@ import { SettingsIcon } from '../components/SettingsIcon'
 import { GlassDropdown } from '../components/forms/GlassDropdown'
 import { projectService, type ApprovalWorkflow, type BillingContract, type BusinessPartnerOption, type CreateBillingPlanRequest, type CreateWorkPackageRequest, type Option, type ProjectBillingResponse, type ProjectMasterData, type ProjectServicePrice, type ProjectWorkspaceResponse, type WorkPackageDemandDetailsResponse, type WorkforcePerson } from '../services/projectService'
 import { createResultWorkbook, createWorkPackageResultWorkbook } from '../utils/workPackageResultWorkbook'
+import { parseDemandBulkRows, type DemandBulkRow } from '../utils/demandBulkUtils'
+import { applyResolvedRatesToBulkRow, demandCostLookupKey, isBillableCategory, type ResolvedCostRate } from '../utils/demandRateUtils'
 import './ProjectWorkspace.css'
 
 const tabs = [{ label: 'Project Information', icon: 'project', sapIcon: 'sap-icon://project-definition-triangle-2' }, { label: 'Budget', icon: 'budget', sapIcon: 'sap-icon://money-bills' }, { label: 'Billing', icon: 'billing', sapIcon: 'sap-icon://receipt' }, { label: 'Billing Due Dates', icon: 'dates', sapIcon: 'sap-icon://date-time' }]
@@ -532,7 +534,7 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     return <div className={billingDetailOpen ? "workspace-billing-item-detail-mode" : ""}><div className="breadcrumb">Project Management / {approvalMode ? 'Approvals / Project Details' : 'Project Workspace'}</div>{workspace && projectDraft && <ProjectDetails data={{ ...workspace, project: projectDraft }} plannedSummary={hasWorkPackageTotals ? workPackageTotals : undefined} soldRevenueOverride={soldRevenue} editing={false} onChange={() => undefined} />}<div className="tabs workspace-tabs" role="tablist" aria-label="Project workspace sections">{tabs.map(({ label, icon }) => {
       const disabled = label === 'Billing' && billingDisabled
       return <button key={label} type="button" className={`tab workspace-tab ${tab === label && !disabled ? 'active' : ''} ${disabled ? 'disabled' : ''}`} onClick={() => { if (!disabled) setTab(label) }} role="tab" aria-selected={tab === label && !disabled} aria-disabled={disabled} disabled={disabled}><WorkspaceTabIcon name={icon} />{label}</button>
-    })}</div><div className="workspace-content">{!workspace || !projectDraft ? workspaceLoading ? <div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div> : <div className="card empty">Select a project from <strong>Project Overview</strong> to view its SAP data.</div> : <>{workspace && projectDraft && <div style={{ display: tab === 'Project Information' ? 'contents' : 'none' }}><FullProjectDetails project={projectDraft} masterData={projectMasterData} workforce={workforceOptions} paymentTermOptions={paymentTermOptions} editing={editingProject} onChange={changeProjectField} /><ProjectDescription value={projectDraft.description} editing={editingProject} onChange={value => changeProjectField('description', value)} /><ProjectResponsibilities items={responsibilitiesDraft} editing={editingProject} partners={projectMasterData?.businessPartners || []} onPartnerChange={changeProjectResponsibility} />{approval && <ApprovalHierarchy approval={approval} working={approvalWorking} onAction={takeApprovalAction} onBack={() => onApprovalBack?.()} showActions={approvalMode} />}</div>}<div style={{ display: tab === 'Budget' ? 'contents' : 'none' }}><WorkPackages onOpen={onOpenWorkPackage} onMessage={onMessage} existing={workspace.workPackages} projectId={workspace.project.id} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectCompanyCode={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCostCenter={codeFromDisplayValue(projectDraft.costCenter)} projectContext={{ status: projectDraft.status, stage: projectDraft.stage, startDate: projectDraft.startDate, endDate: projectDraft.endDate, blockedFunctions: projectDraft.blockedFunctions, customerCode: projectDraft.customerCode }} serviceUnits={projectMasterData?.serviceUnits || []} editingMode={editingProject} budgetSummaries={workPackageSummaries} onBudgetSummariesChange={setWorkPackageSummaries} onWorkPackagesChange={workPackages => onWorkspaceChange(workspace ? { ...workspace, workPackages } : null)} /></div><div style={{ display: tab === 'Billing' ? 'contents' : 'none' }}><Billing projectId={workspace.project.id} projectName={projectDraft.name} salesOrganization={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectProfitCenter={projectDraft.profitCenter} serviceOptions={[...(projectMasterData?.teamRoles || []), ...(projectMasterData?.additionalResourceTypes || []), ...(projectMasterData?.serviceUnits || [])]} budgetSummaries={workPackageSummaries} onBillingDirtyChange={setBillingDirty} onDetailPageChange={setBillingDetailOpen} /></div><div style={{ display: tab === 'Billing Due Dates' ? 'contents' : 'none' }}><BillingDueDates projectId={workspace.project.id} projectCurrency={codeFromDisplayValue(projectDraft.currency)} active={tab === 'Billing Due Dates' && !billingDetailOpen} editing={editingProject} /></div></>}</div>{workspace && !approvalMode && <div className="project-bottom-actions workspace-global-actions">{editingProject ? <><button className="primary" type="button" disabled={savingProject} onClick={saveProjectChanges}>{savingProject ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelProjectChanges} disabled={savingProject}>Cancel</button></> : <button className="primary" type="button" onClick={openProjectEdit}>Edit</button>}</div>}</div>
+    })}</div><div className="workspace-content">{!workspace || !projectDraft ? workspaceLoading ? <div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div> : <div className="card empty">Select a project from <strong>Project Overview</strong> to view its SAP data.</div> : <>{workspace && projectDraft && <div style={{ display: tab === 'Project Information' ? 'contents' : 'none' }}><FullProjectDetails project={projectDraft} masterData={projectMasterData} workforce={workforceOptions} paymentTermOptions={paymentTermOptions} editing={editingProject} onChange={changeProjectField} /><ProjectDescription value={projectDraft.description} editing={editingProject} onChange={value => changeProjectField('description', value)} /><ProjectResponsibilities items={responsibilitiesDraft} editing={editingProject} partners={projectMasterData?.businessPartners || []} onPartnerChange={changeProjectResponsibility} />{approval && <ApprovalHierarchy approval={approval} working={approvalWorking} onAction={takeApprovalAction} onBack={() => onApprovalBack?.()} showActions={approvalMode} />}</div>}<div style={{ display: tab === 'Budget' ? 'contents' : 'none' }}><WorkPackages onOpen={onOpenWorkPackage} onMessage={onMessage} existing={workspace.workPackages} projectId={workspace.project.id} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectCompanyCode={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCostCenter={codeFromDisplayValue(projectDraft.costCenter)} projectContext={{ status: projectDraft.status, stage: projectDraft.stage, startDate: projectDraft.startDate, endDate: projectDraft.endDate, blockedFunctions: projectDraft.blockedFunctions, customerCode: projectDraft.customerCode }} serviceUnits={projectMasterData?.serviceUnits || []} masterData={projectMasterData} editingMode={editingProject} budgetSummaries={workPackageSummaries} onBudgetSummariesChange={setWorkPackageSummaries} onWorkPackagesChange={workPackages => onWorkspaceChange(workspace ? { ...workspace, workPackages } : null)} /></div><div style={{ display: tab === 'Billing' ? 'contents' : 'none' }}><Billing projectId={workspace.project.id} projectName={projectDraft.name} salesOrganization={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectProfitCenter={projectDraft.profitCenter} serviceOptions={[...(projectMasterData?.teamRoles || []), ...(projectMasterData?.additionalResourceTypes || []), ...(projectMasterData?.serviceUnits || [])]} budgetSummaries={workPackageSummaries} onBillingDirtyChange={setBillingDirty} onDetailPageChange={setBillingDetailOpen} /></div><div style={{ display: tab === 'Billing Due Dates' ? 'contents' : 'none' }}><BillingDueDates projectId={workspace.project.id} projectCurrency={codeFromDisplayValue(projectDraft.currency)} active={tab === 'Billing Due Dates' && !billingDetailOpen} editing={editingProject} /></div></>}</div>{workspace && !approvalMode && <div className="project-bottom-actions workspace-global-actions">{editingProject ? <><button className="primary" type="button" disabled={savingProject} onClick={saveProjectChanges}>{savingProject ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelProjectChanges} disabled={savingProject}>Cancel</button></> : <button className="primary" type="button" onClick={openProjectEdit}>Edit</button>}</div>}</div>
 }
 
 function ApprovalHierarchy({ approval, working, onAction, onBack, showActions = true }: { approval: ApprovalWorkflow; working: boolean; onAction: (action: 'approve' | 'reject') => void; onBack: () => void; showActions?: boolean }) {
@@ -713,9 +715,7 @@ const budgetColumns: Array<{ key: BudgetColumnKey; label: string }> = [
 ]
 const defaultBudgetColumns = budgetColumns.filter(column => column.key !== 'type' && column.key !== 'staffedEffort').map(column => column.key)
 const budgetColumnWidths: Record<BudgetColumnKey, number> = { name: 10, description: 10, id: 10, duration: 12, workItem: 7, staffingStatus: 10, type: 7, service: 7, quantity: 6, effort: 6, staffedEffort: 6, cost: 12, revenue: 12, information: 3 }
-type DemandBulkRow = { sourceRow: number; demandType: string; workPackageId: string; workPackageName: string; workPackageType: string; type: 'team' | 'additional' | 'expense'; resourceId: string; deliveryServiceOrg: string; workItem: string; plannedEffort: string; billingControlCategory: string; quantity: string; expenseCost: string; expenseRevenue: string; status?: string; reason?: string; error?: string }
-
-function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency, projectCompanyCode, projectCostCenter, projectContext, serviceUnits, budgetSummaries, onBudgetSummariesChange, onWorkPackagesChange, editingMode }: { onOpen: (workPackage: SelectedWorkPackage) => void; onMessage: (state: DialogState) => void; existing: ProjectWorkspaceResponse['workPackages']; projectId: string; projectCurrency: string; projectCompanyCode: string; projectCostCenter: string; projectContext: Pick<ProjectWorkspaceResponse['project'], 'status' | 'stage' | 'startDate' | 'endDate' | 'blockedFunctions' | 'customerCode'>; serviceUnits: Option[]; budgetSummaries: Record<string, WorkPackageBudgetSummary>; onBudgetSummariesChange: Dispatch<SetStateAction<Record<string, WorkPackageBudgetSummary>>>; onWorkPackagesChange: (items: ProjectWorkspaceResponse['workPackages']) => void; editingMode: boolean }) {
+function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency, projectCompanyCode, projectCostCenter, projectContext, serviceUnits, masterData, budgetSummaries, onBudgetSummariesChange, onWorkPackagesChange, editingMode }: { onOpen: (workPackage: SelectedWorkPackage) => void; onMessage: (state: DialogState) => void; existing: ProjectWorkspaceResponse['workPackages']; projectId: string; projectCurrency: string; projectCompanyCode: string; projectCostCenter: string; projectContext: Pick<ProjectWorkspaceResponse['project'], 'status' | 'stage' | 'startDate' | 'endDate' | 'blockedFunctions' | 'customerCode'>; serviceUnits: Option[]; masterData?: ProjectMasterData | null; budgetSummaries: Record<string, WorkPackageBudgetSummary>; onBudgetSummariesChange: Dispatch<SetStateAction<Record<string, WorkPackageBudgetSummary>>>; onWorkPackagesChange: (items: ProjectWorkspaceResponse['workPackages']) => void; editingMode: boolean }) {
   const [openedWorkItems, setOpenedWorkItems] = useState<WorkPackageDemandDetailsResponse['workItems'] | null>(null)
   const [openedWorkPackageId, setOpenedWorkPackageId] = useState<string | null>(null)
   const [workItemTarget, setWorkItemTarget] = useState<{ id: string; name: string } | null>(null)
@@ -741,8 +741,10 @@ function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency,
   const [demandBulkOpen, setDemandBulkOpen] = useState(false)
   const [demandBulkRows, setDemandBulkRows] = useState<DemandBulkRow[]>([])
   const [demandBulkWorking, setDemandBulkWorking] = useState(false)
+  const [demandRatesLoading, setDemandRatesLoading] = useState(false)
   const [demandBulkProgress, setDemandBulkProgress] = useState(0)
   const demandWorkbookBuffer = useRef<ArrayBuffer | null>(null)
+  const demandRateLookupVersion = useRef(0)
   const [editing, setEditing] = useState(false)
   const [savingEdits, setSavingEdits] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, { name: string; description: string; startDate: string; endDate: string; unitQuantity: string }>>({})
@@ -757,6 +759,27 @@ function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency,
   const projectStartDate = dateInputValue(projectContext.startDate)
   const projectEndDate = dateInputValue(projectContext.endDate)
   const openCreate = () => { setForm({ ...blankWorkPackage(), projectId, startDate: projectStartDate, endDate: projectEndDate }); setCreateOpen(true) }
+  const downloadSampleTemplate = async (path: string, filename: string) => {
+    try {
+      const response = await fetch(path, { credentials: 'include' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const buffer = await response.arrayBuffer()
+      const header = new Uint8Array(buffer.slice(0, 2))
+      if (header.length < 2 || header[0] !== 0x50 || header[1] !== 0x4b) {
+        throw new Error('The template response was not a valid Excel workbook. Please refresh the page and try again.')
+      }
+      const objectUrl = URL.createObjectURL(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+    } catch (error) {
+      onMessage({ type: 'error', title: 'Template download failed', message: error instanceof Error ? error.message : 'Unable to download the sample Excel template.' })
+    }
+  }
   const downloadBulkResult = (rows = bulkRows) => {
     const sourceBuffer = bulkWorkbookBuffer.current
     if (!sourceBuffer) {
@@ -785,7 +808,107 @@ function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency,
       onMessage({ type: 'error', title: 'Result download failed', message: error instanceof Error ? error.message : 'Unable to create the demand result workbook.' })
     }
   }
-  const openDemandBulkUpload = () => { setDemandBulkRows([]); setDemandBulkProgress(0); setDemandBulkOpen(true) }
+  const openDemandBulkUpload = () => { demandRateLookupVersion.current += 1; setDemandRatesLoading(false); setDemandBulkRows([]); setDemandBulkProgress(0); setDemandBulkOpen(true) }
+  const resolveDemandBulkRates = async (parsedRows: DemandBulkRow[]) => {
+    const rateTargets = parsedRows
+      .map((row, index) => ({ row, index }))
+      .filter(({ row }) => !row.error && (row.type === 'team' || row.type === 'additional') && row.resourceId && row.deliveryServiceOrg)
+    if (!rateTargets.length) return
+    const lookupVersion = ++demandRateLookupVersion.current
+    setDemandRatesLoading(true)
+    try {
+      const revenueTargets = rateTargets.filter(({ row }) => row.type === 'additional' || isBillableCategory(row.billingControlCategory))
+      const revenuePromise = revenueTargets.length
+        ? projectService.recalculateDemandRevenueRates({
+          projectId,
+          customer: projectContext.customerCode || '',
+          salesOrganization: '1000',
+          rows: revenueTargets.map(({ row }) => ({
+            type: row.type,
+            material: row.resourceId,
+            deliveryServiceOrg: row.deliveryServiceOrg,
+            workItem: row.workItem || '',
+            workPackage: row.workPackageId,
+          })),
+        })
+        : Promise.resolve({ rates: [] })
+
+      const uniqueCostRequests = new Map<string, { workPackageId: string; wbsElementExternalID?: string; resourceId: string; deliveryServiceOrg: string; workItem: string }>()
+      for (const { row } of rateTargets) {
+        const key = demandCostLookupKey({
+          workPackageId: row.workPackageId,
+          resourceId: row.resourceId,
+          deliveryServiceOrg: row.deliveryServiceOrg,
+          workItem: row.workItem,
+        })
+        if (!uniqueCostRequests.has(key)) {
+          const wp = all.find(item => item.id.trim().toUpperCase() === row.workPackageId.trim().toUpperCase())
+          uniqueCostRequests.set(key, {
+            workPackageId: row.workPackageId,
+            wbsElementExternalID: wp && 'wbsElementExternalID' in wp ? wp.wbsElementExternalID : undefined,
+            resourceId: row.resourceId,
+            deliveryServiceOrg: row.deliveryServiceOrg,
+            workItem: row.workItem,
+          })
+        }
+      }
+
+      const costOutcomes = new Map<string, { rate?: ResolvedCostRate; failed?: boolean }>()
+      const costEntries = [...uniqueCostRequests.entries()]
+      const concurrency = 6
+      const fetchCostBatches = async () => {
+        for (let offset = 0; offset < costEntries.length; offset += concurrency) {
+          if (demandRateLookupVersion.current !== lookupVersion) return
+          const slice = costEntries.slice(offset, offset + concurrency)
+          const settled = await Promise.allSettled(slice.map(([, req]) => projectService.getDemandCostRate({
+            projectId,
+            workPackageId: req.workPackageId,
+            wbsElementExternalID: req.wbsElementExternalID,
+            workItem: req.workItem || undefined,
+            activityType: req.resourceId,
+            deliveryServiceOrg: req.deliveryServiceOrg,
+            companyCode: projectCompanyCode,
+          })))
+          settled.forEach((result, idx) => {
+            const [key] = slice[idx]
+            if (result.status === 'fulfilled') costOutcomes.set(key, { rate: result.value })
+            else costOutcomes.set(key, { failed: true })
+          })
+        }
+      }
+
+      const [revenueSettled] = await Promise.allSettled([revenuePromise, fetchCostBatches()])
+      if (demandRateLookupVersion.current !== lookupVersion) return
+
+      const revenueFailed = revenueSettled.status === 'rejected'
+      const revenueByRowIndex = new Map<number, { rate: number; currency?: string } | null>()
+      if (revenueSettled.status === 'fulfilled') {
+        revenueTargets.forEach(({ index }, rateIndex) => {
+          revenueByRowIndex.set(index, revenueSettled.value.rates[rateIndex] || null)
+        })
+      }
+
+      const enriched = parsedRows.map((row, index) => {
+        if (row.error || row.type === 'expense') return row
+        const key = demandCostLookupKey({
+          workPackageId: row.workPackageId,
+          resourceId: row.resourceId,
+          deliveryServiceOrg: row.deliveryServiceOrg,
+          workItem: row.workItem,
+        })
+        const costOutcome = costOutcomes.get(key)
+        return applyResolvedRatesToBulkRow(row, {
+          costRate: costOutcome?.rate ?? null,
+          costLookupFailed: Boolean(costOutcome?.failed),
+          revenueRate: revenueByRowIndex.get(index) ?? null,
+          revenueLookupFailed: revenueFailed,
+        })
+      })
+      setDemandBulkRows(enriched)
+    } finally {
+      if (demandRateLookupVersion.current === lookupVersion) setDemandRatesLoading(false)
+    }
+  }
   const parseDemandBulkFile = async (file?: File) => {
     if (!file) return
     try {
@@ -795,85 +918,78 @@ function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency,
       const sheet = book.Sheets['Upload Data']
       if (!sheet) throw new Error('Use the provided template and keep the sheet named “Upload Data”.')
       const values = XLSX.utils.sheet_to_json<Array<string | number | Date>>(sheet, { header: 1, defval: '' })
-      const headers = (values[0] || []).map(value => String(value).trim().toLowerCase().replace(/\s*\*\s*$/, ''))
-      const column = (label: string) => headers.indexOf(label.toLowerCase())
-      const value = (source: Array<string | number | Date>, label: string) => { const index = column(label); return index < 0 ? '' : String(source[index] ?? '').trim() }
-      const hasResults = column('status') >= 0
-      const rows = values.slice(1).map((source, index) => ({ source, sourceRow: index + 2 })).filter(({ source }) => source.some((cell, index) => index > 0 && index < 10 && String(cell).trim())).map(({ source, sourceRow }) => {
-        const demandType = value(source, 'Demand Type').toLowerCase()
-        const type: DemandBulkRow['type'] = demandType === 'role' ? 'team' : demandType === 'additional resource' ? 'additional' : 'expense'
-        const workPackageId = value(source, 'Work Package ID')
-        const workPackage = all.find(item => item.id.trim().toUpperCase() === workPackageId.trim().toUpperCase())
-        const row: DemandBulkRow = {
-          sourceRow, demandType: value(source, 'Demand Type'), workPackageId, workPackageName: workPackage?.name || '', workPackageType: workPackage?.type || '', type,
-          resourceId: value(source, 'Resource/Service/Expense Type'),
-          deliveryServiceOrg: value(source, 'Delivery Organization'), workItem: value(source, 'Work Item'),
-          plannedEffort: value(source, 'Effort (Planned)'), billingControlCategory: value(source, 'Billing Control Category'),
-          quantity: value(source, 'Quantity'), expenseCost: value(source, 'Cost'), expenseRevenue: value(source, 'Revenue'),
-          status: hasResults ? value(source, 'Status') : '', reason: hasResults ? value(source, 'Reason') : '',
-        }
-        const quantity = Number(row.quantity)
-        if (!workPackageId) row.error = 'Work Package ID is required.'
-        else if (!workPackage) row.error = `Work Package ID ${workPackageId} does not belong to this project.`
-        else if (!['role', 'additional resource', 'expense'].includes(demandType)) row.error = 'Select Role, Additional Resource, or Expense.'
-        else if (!row.resourceId) row.error = 'Resource/Service/Expense Type is required.'
-        else if (!Number.isFinite(quantity) || quantity <= 0) row.error = 'Quantity must be greater than zero.'
-        else if (!row.billingControlCategory) row.error = 'Billing Control Category is required.'
-        else if (type === 'team' && (!Number.isFinite(Number(row.plannedEffort)) || Number(row.plannedEffort) <= 0)) row.error = 'Effort (Planned) must be greater than zero for a Role.'
-        else if ((type === 'team' || type === 'additional') && !row.deliveryServiceOrg) row.error = 'Delivery Organization is required for this demand type.'
-        else if (type === 'expense' && ((row.expenseCost && (!Number.isFinite(Number(row.expenseCost)) || Number(row.expenseCost) < 0)) || (row.expenseRevenue && (!Number.isFinite(Number(row.expenseRevenue)) || Number(row.expenseRevenue) < 0)))) row.error = 'Optional expense Cost and Revenue values must be zero or greater.'
-        return row
-      })
+      const { rows, hasResults } = parseDemandBulkRows(values, all, masterData)
       if (!rows.length) throw new Error('The Upload Data sheet has no demand rows. Fill in a resource/type and demand data for each row.')
       const selectedRows = hasResults ? rows.filter(row => row.status?.toLowerCase() === 'failed') : rows
       if (!selectedRows.length) throw new Error('This result workbook has no Failed rows to retry.')
       setDemandBulkRows(selectedRows); setDemandBulkProgress(0)
+      void resolveDemandBulkRates(selectedRows)
     } catch (error) {
       onMessage({ type: 'error', title: 'Unable to read demand workbook', message: error instanceof Error ? error.message : 'Check the demand upload workbook and try again.' })
     }
   }
+  const refreshUploadedWorkPackageSummaries = async (rows: DemandBulkRow[]) => {
+    const succeededWpIds = [...new Set(rows.filter(row => row.status === 'Success' && row.workPackageId).map(row => row.workPackageId))]
+    if (!succeededWpIds.length) return
+    const refreshedEntries = await Promise.all(succeededWpIds.map(async wpId => {
+      const wp = all.find(item => item.id.trim().toUpperCase() === wpId.trim().toUpperCase())
+      if (!wp) return null
+      return [wp.id, await fetchWorkPackageBudgetSummary(projectId, wp)] as const
+    }))
+    const validEntries = refreshedEntries.filter((entry): entry is readonly [string, WorkPackageBudgetSummary] => Boolean(entry))
+    if (validEntries.length) {
+      onBudgetSummariesChange(current => ({ ...current, ...Object.fromEntries(validEntries) }))
+    }
+  }
   const submitDemandBulk = async () => {
-    if (!demandBulkRows.length || demandBulkWorking || demandBulkRows.some(row => row.error)) return
-    const rows = demandBulkRows.map(row => ({ ...row, status: '', reason: '' }))
+    if (!demandBulkRows.length || demandBulkWorking || demandRatesLoading || demandBulkRows.some(row => row.error)) return
+    const hasPreviousRun = demandBulkRows.some(row => row.status)
+    const rows = demandBulkRows.map(row => (!hasPreviousRun || row.status === 'Failed') ? { ...row, status: '', reason: '' } : { ...row })
+    const targets = rows.filter(row => !row.status)
+    if (!targets.length) return
     const batchSize = 50
     setDemandBulkWorking(true); setDemandBulkProgress(0)
     try {
       let processed = 0
-      for (let offset = 0; offset < rows.length; offset += batchSize) {
-        const batch = rows.slice(offset, offset + batchSize)
+      for (let offset = 0; offset < targets.length; offset += batchSize) {
+        const batch = targets.slice(offset, offset + batchSize)
         try {
           const response = await projectService.createDemandsBatch({
             projectId,
             demands: batch.map(row => ({
               workPackageId: row.workPackageId, workPackageName: row.workPackageName, workPackageType: row.workPackageType,
               type: row.type, resourceId: row.resourceId, deliveryServiceOrg: row.deliveryServiceOrg,
-              workitem: row.workItem, effort: row.type === 'team' ? row.plannedEffort : row.type === 'additional' ? row.quantity : '',
+              workitem: row.workItem, skills: row.skills || '', unitOfMeasure: row.unitOfMeasure || '',
+              effort: row.type === 'team' ? row.plannedEffort : row.type === 'additional' ? row.quantity : '',
               billingControlCategory: row.billingControlCategory, expenseCost: row.expenseCost || '0', expenseRevenue: row.expenseRevenue || '0',
             })),
           })
           batch.forEach((row, index) => {
             const outcome = response.results[index]
             row.status = outcome?.status === 'success' ? 'Success' : outcome?.status === 'failed' ? 'Failed' : outcome?.status === 'notAttempted' ? 'Not attempted' : 'Unknown'
-            row.reason = outcome?.reason || ''
+            row.reason = outcome?.reason || (row.status === 'Success' && row.rateWarning ? row.rateWarning : '')
           })
         } catch (error) {
           const reason = error instanceof ApiError ? error.message : 'SAP did not return a confirmed result for this batch. Verify in SAP before retrying.'
           const unknown = !(error instanceof ApiError) || error.status >= 500
           batch.forEach(row => { row.status = unknown ? 'Unknown' : 'Failed'; row.reason = reason })
-          rows.slice(offset + batch.length).forEach(row => { row.status = 'Not attempted'; row.reason = 'This row was not sent because the previous SAP batch could not be verified.' })
-          processed = rows.length
+          targets.slice(offset + batch.length).forEach(row => { row.status = 'Not attempted'; row.reason = 'This row was not sent because the previous SAP batch could not be verified.' })
+          processed = targets.length
           setDemandBulkRows([...rows]); setDemandBulkProgress(100); downloadDemandBulkResult(rows)
+          await refreshUploadedWorkPackageSummaries(rows)
           return
         }
         processed += batch.length
         if (batch.some(row => row.status === 'Unknown' || row.status === 'Not attempted')) {
-          rows.slice(offset + batch.length).forEach(row => { row.status = 'Not attempted'; row.reason = 'This row was not sent because the previous SAP batch could not be verified.' })
-          setDemandBulkRows([...rows]); setDemandBulkProgress(Math.round(processed / rows.length * 100)); downloadDemandBulkResult(rows)
+          targets.slice(offset + batch.length).forEach(row => { row.status = 'Not attempted'; row.reason = 'This row was not sent because the previous SAP batch could not be verified.' })
+          setDemandBulkRows([...rows]); setDemandBulkProgress(Math.round(processed / targets.length * 100)); downloadDemandBulkResult(rows)
+          await refreshUploadedWorkPackageSummaries(rows)
           return
         }
-        setDemandBulkRows([...rows]); setDemandBulkProgress(Math.round(processed / rows.length * 100))
+        setDemandBulkRows([...rows]); setDemandBulkProgress(Math.round(processed / targets.length * 100))
       }
       setDemandBulkRows([...rows]); setDemandBulkProgress(100); downloadDemandBulkResult(rows)
+      await refreshUploadedWorkPackageSummaries(rows)
     } finally { setDemandBulkWorking(false) }
   }
   const parseBulkFile = async (file?: File) => {
@@ -1343,8 +1459,8 @@ function WorkPackages({ onOpen, onMessage, existing, projectId, projectCurrency,
     
     {settingsOpen && <div className="column-modal-backdrop" role="presentation" onMouseDown={cancelSettings}><div className="column-modal billing-column-modal" role="dialog" aria-modal="true" aria-labelledby="budget-column-modal-title" onMouseDown={event => event.stopPropagation()}><div className="column-modal-header"><h2 id="budget-column-modal-title">Columns</h2><button className="column-reset" type="button" onClick={resetSettings}>Reset</button></div><div className="column-search"><input value={columnSearch} onChange={event => setColumnSearch(event.target.value)} placeholder="Search columns" autoFocus /><span aria-hidden="true">âŒ•</span></div><label className="column-select-all"><input type="checkbox" checked={visibleColumns.length === budgetColumns.length} onChange={event => setVisibleColumns(event.target.checked ? budgetColumns.map(column => column.key) : [])} /><strong>Select All</strong><span>Columns ({visibleColumns.length}/{budgetColumns.length})</span></label><div className="column-list">{searchedColumns.map(renderChoice)}{!searchedColumns.length && <div className="column-empty">No matching columns</div>}</div><div className="column-modal-actions"><button className="primary" type="button" onClick={() => setSettingsOpen(false)}>OK</button><button className="text-button" type="button" onClick={cancelSettings}>Cancel</button></div></div></div>}
     {openedWorkItems && <div className="work-item-popover-backdrop" role="presentation" onMouseDown={() => { setOpenedWorkItems(null); setOpenedWorkPackageId(null) }}><div className="work-item-picker" style={{ top: workItemPopupPosition.top, left: workItemPopupPosition.left }} role="dialog" aria-modal="false" aria-labelledby="work-item-details-title" onMouseDown={event => event.stopPropagation()}><div className="work-item-picker-header"><strong id="work-item-details-title">Assigned</strong><button type="button" onClick={() => { setOpenedWorkItems(null); setOpenedWorkPackageId(null) }}>Close</button></div><div className="work-item-picker-subheading"><strong>Work Item List</strong></div><div className="work-item-picker-list">{openedWorkItems.map((workItem, index) => <div className="work-item-picker-option" key={`${workItem.workPackageId}-${workItem.workItem}-${index}`}><span>{workItem.workItemName || workItem.workItem || 'Work Item'}</span><small>{workItem.workItem || '-'}</small></div>)}</div>{editing && openedWorkPackageId && <div className="work-item-picker-actions"><button type="button" className="primary" onClick={() => { const item = all.find(value => value.id === openedWorkPackageId); if (item) openWorkItemEditor(item) }}>Edit</button></div>}</div></div>}
-    {bulkOpen && <div className="work-package-modal-backdrop" role="presentation" onMouseDown={() => !bulkWorking && setBulkOpen(false)}><div className={`work-package-modal bulk-work-package-modal${bulkRows.length ? ' has-preview' : ''}`} role="dialog" aria-modal="true" aria-labelledby="bulk-work-package-title" onMouseDown={event => event.stopPropagation()}><div className="work-package-modal-header"><div><p className="work-package-step">Budget</p><h2 id="bulk-work-package-title">Bulk upload work packages</h2></div><button type="button" className="text-button" onClick={() => setBulkOpen(false)} disabled={bulkWorking}>Close</button></div><div className="bulk-upload-toolbar"><label className="bulk-file-drop"><span aria-hidden="true">⇧</span><strong>Upload Excel file</strong><small>Choose the completed template (.xlsx)</small><input type="file" accept=".xlsx,.xls" disabled={bulkWorking} onChange={event => { void parseBulkFile(event.target.files?.[0]); event.target.value = '' }} /></label><a className="secondary bulk-sample-download" href="/templates/Workpackage_Upload_Template_Rev8.xlsx" download="Workpackage_Upload_Template_Rev8.xlsx">↓ Download sample Excel template</a></div>{bulkRows.length > 0 && <><div className="bulk-preview-heading"><strong>{bulkRows.some(row => row.status) ? 'Results' : 'Preview'} ({bulkRows.length} rows)</strong><span>{bulkRows.some(row => row.status) ? `${bulkRows.filter(row => row.status === 'Success').length} succeeded · ${bulkRows.filter(row => row.status === 'Failed').length} failed · ${bulkRows.filter(row => row.status === 'Unknown').length} need verification` : 'Only the “Upload Data” sheet is processed. Failed rows in a result workbook can be uploaded again.'}</span></div><div className="bulk-preview-table"><table><thead><tr><th>Type</th><th>Name</th><th>Description</th><th>Start</th><th>End</th><th>Work Item</th><th>Service</th><th>Quantity</th>{bulkRows.some(row => row.status) ? <><th>Status</th><th>Reason</th></> : <th>Validation</th>}</tr></thead><tbody>{bulkRows.map((row, index) => <tr key={`${row.name}-${index}`}><td>{row.type === 'service' ? 'Service Based (Unit)' : 'Resource Based (Time)'}</td><td>{row.name || '—'}</td><td>{row.description || '—'}</td><td>{row.startDate || '—'}</td><td>{row.endDate || '—'}</td><td>{row.workItem || '—'}</td><td>{row.service || '—'}</td><td>{row.unitQuantity || '—'}</td>{bulkRows.some(value => value.status) ? <><td className={`bulk-result-status ${(row.status || '').toLowerCase()}`}>{row.status || '—'}</td><td className="bulk-result-reason">{row.reason || '—'}</td></> : <td className={row.error ? 'invalid' : 'valid'}>{row.error || 'Ready'}</td>}</tr>)}</tbody></table></div>{bulkWorking && <div className="bulk-progress" role="status"><div className="bulk-progress-label"><strong>Posting work packages</strong><span>{bulkProgress}%</span></div><div className="bulk-progress-track"><span style={{ width: `${bulkProgress}%` }} /></div></div>}</>}<div className="form-actions"><button type="button" className="secondary" onClick={() => setBulkOpen(false)} disabled={bulkWorking}>Cancel</button>{bulkRows.length > 0 && <><button type="button" className="secondary" onClick={() => downloadBulkResult()} disabled={bulkWorking}>Download results</button><button type="button" className="primary" onClick={() => void submitBulk()} disabled={bulkWorking || bulkRows.some(row => row.error)}>{bulkWorking ? 'Posting...' : 'Create work packages'}</button></>}</div></div></div>}
-    {demandBulkOpen && <div className="work-package-modal-backdrop" role="presentation" onMouseDown={() => !demandBulkWorking && setDemandBulkOpen(false)}><div className={`work-package-modal bulk-work-package-modal${demandBulkRows.length ? ' has-preview' : ''}`} role="dialog" aria-modal="true" aria-labelledby="demand-bulk-title" onMouseDown={event => event.stopPropagation()}><div className="work-package-modal-header"><div><p className="work-package-step">Work package details</p><h2 id="demand-bulk-title">Demand Set Bulk Upload</h2></div><button type="button" className="text-button" onClick={() => setDemandBulkOpen(false)} disabled={demandBulkWorking}>Close</button></div><div className="bulk-upload-toolbar"><label className="bulk-file-drop"><span aria-hidden="true">⇧</span><strong>Upload demand Excel file</strong><small>Choose a completed demand template (.xlsx)</small><input type="file" accept=".xlsx,.xls" disabled={demandBulkWorking} onChange={event => { void parseDemandBulkFile(event.target.files?.[0]); event.target.value = '' }} /></label><a className="secondary bulk-sample-download" href="/templates/Customer_Project_Demand_Upload_Template_Rev7.xlsx" download="Customer_Project_Demand_Upload_Template_Rev7.xlsx">↓ Download sample Excel template</a></div><div className="bulk-preview-heading demand-bulk-target"><strong>Multiple work packages supported</strong><span>Each row is posted to the Work Package ID in column J. IDs are checked against this project.</span></div>{demandBulkRows.length > 0 && <><div className="bulk-preview-heading"><strong>{demandBulkRows.some(row => row.status) ? 'Results' : 'Preview'} ({demandBulkRows.length} rows)</strong><span>{demandBulkRows.some(row => row.status) ? `${demandBulkRows.filter(row => row.status === 'Success').length} succeeded · ${demandBulkRows.filter(row => row.status === 'Failed').length} failed · ${demandBulkRows.filter(row => row.status === 'Unknown').length} need verification` : 'Only the “Upload Data” sheet is posted. Failed rows from a result workbook can be uploaded again.'}</span></div><div className="bulk-preview-table"><table><thead><tr><th>Work Package ID</th><th>Work Package Name</th><th>Demand Type</th><th>Resource / Expense Type</th><th>Delivery Organization</th><th>Work Item</th><th>Planned Effort</th><th>Billing Category</th><th>Quantity</th><th>Cost</th><th>Revenue</th>{demandBulkRows.some(row => row.status) ? <><th>Status</th><th>Reason</th></> : <th>Validation</th>}</tr></thead><tbody>{demandBulkRows.map((row, index) => <tr key={`${row.sourceRow}-${index}`}><td>{row.workPackageId || '—'}</td><td>{row.workPackageName || '—'}</td><td>{row.demandType || '—'}</td><td>{row.resourceId || '—'}</td><td>{row.deliveryServiceOrg || '—'}</td><td>{row.workItem || '—'}</td><td>{row.plannedEffort || '—'}</td><td>{row.billingControlCategory || '—'}</td><td>{row.quantity || '—'}</td><td>{row.expenseCost || '—'}</td><td>{row.expenseRevenue || '—'}</td>{demandBulkRows.some(value => value.status) ? <><td className={`bulk-result-status ${(row.status || '').toLowerCase()}`}>{row.status || '—'}</td><td className="bulk-result-reason">{row.reason || '—'}</td></> : <td className={row.error ? 'invalid' : 'valid'}>{row.error || 'Ready'}</td>}</tr>)}</tbody></table></div>{demandBulkWorking && <div className="bulk-progress" role="status"><div className="bulk-progress-label"><strong>Posting demand records</strong><span>{demandBulkProgress}%</span></div><div className="bulk-progress-track"><span style={{ width: `${demandBulkProgress}%` }} /></div></div>}</>}<div className="form-actions"><button type="button" className="secondary" onClick={() => setDemandBulkOpen(false)} disabled={demandBulkWorking}>Cancel</button>{demandBulkRows.length > 0 && <><button type="button" className="secondary" onClick={() => downloadDemandBulkResult()} disabled={demandBulkWorking}>Download results</button><button type="button" className="primary" onClick={() => void submitDemandBulk()} disabled={demandBulkWorking || demandBulkRows.some(row => row.error)}>{demandBulkWorking ? 'Posting...' : demandBulkRows.some(row => row.status) ? 'Retry failed demands' : 'Create demands'}</button></>}</div></div></div>}
+    {bulkOpen && <div className="work-package-modal-backdrop" role="presentation" onMouseDown={() => !bulkWorking && setBulkOpen(false)}><div className={`work-package-modal bulk-work-package-modal${bulkRows.length ? ' has-preview' : ''}`} role="dialog" aria-modal="true" aria-labelledby="bulk-work-package-title" onMouseDown={event => event.stopPropagation()}><div className="work-package-modal-header"><div><p className="work-package-step">Budget</p><h2 id="bulk-work-package-title">Bulk upload work packages</h2></div><button type="button" className="text-button" onClick={() => setBulkOpen(false)} disabled={bulkWorking}>Close</button></div><div className="bulk-upload-toolbar"><label className="bulk-file-drop"><span aria-hidden="true">⇧</span><strong>Upload Excel file</strong><small>Choose the completed template (.xlsx)</small><input type="file" accept=".xlsx,.xls" disabled={bulkWorking} onChange={event => { void parseBulkFile(event.target.files?.[0]); event.target.value = '' }} /></label><a className="secondary bulk-sample-download" href="/templates/Workpackage_Upload_Template_Rev8.xlsx" download="Workpackage_Upload_Template_Rev8.xlsx" onClick={event => { event.preventDefault(); void downloadSampleTemplate('/templates/Workpackage_Upload_Template_Rev8.xlsx', 'Workpackage_Upload_Template_Rev8.xlsx') }}>↓ Download sample Excel template</a></div>{bulkRows.length > 0 && <><div className="bulk-preview-heading"><strong>{bulkRows.some(row => row.status) ? 'Results' : 'Preview'} ({bulkRows.length} rows)</strong><span>{bulkRows.some(row => row.status) ? `${bulkRows.filter(row => row.status === 'Success').length} succeeded · ${bulkRows.filter(row => row.status === 'Failed').length} failed · ${bulkRows.filter(row => row.status === 'Unknown').length} need verification` : 'Only the “Upload Data” sheet is processed. Failed rows in a result workbook can be uploaded again.'}</span></div><div className="bulk-preview-table"><table><thead><tr><th>Type</th><th>Name</th><th>Description</th><th>Start</th><th>End</th><th>Work Item</th><th>Service</th><th>Quantity</th>{bulkRows.some(row => row.status) ? <><th>Status</th><th>Reason</th></> : <th>Validation</th>}</tr></thead><tbody>{bulkRows.map((row, index) => <tr key={`${row.name}-${index}`}><td>{row.type === 'service' ? 'Service Based (Unit)' : 'Resource Based (Time)'}</td><td>{row.name || '—'}</td><td>{row.description || '—'}</td><td>{row.startDate || '—'}</td><td>{row.endDate || '—'}</td><td>{row.workItem || '—'}</td><td>{row.service || '—'}</td><td>{row.unitQuantity || '—'}</td>{bulkRows.some(value => value.status) ? <><td className={`bulk-result-status ${(row.status || '').toLowerCase()}`}>{row.status || '—'}</td><td className="bulk-result-reason">{row.reason || '—'}</td></> : <td className={row.error ? 'invalid' : 'valid'}>{row.error || 'Ready'}</td>}</tr>)}</tbody></table></div>{bulkWorking && <div className="bulk-progress" role="status"><div className="bulk-progress-label"><strong>Posting work packages</strong><span>{bulkProgress}%</span></div><div className="bulk-progress-track"><span style={{ width: `${bulkProgress}%` }} /></div></div>}</>}<div className="form-actions"><button type="button" className="secondary" onClick={() => setBulkOpen(false)} disabled={bulkWorking}>Cancel</button>{bulkRows.length > 0 && <><button type="button" className="secondary" onClick={() => downloadBulkResult()} disabled={bulkWorking}>Download results</button><button type="button" className="primary" onClick={() => void submitBulk()} disabled={bulkWorking || bulkRows.some(row => row.error)}>{bulkWorking ? 'Posting...' : 'Create work packages'}</button></>}</div></div></div>}
+    {demandBulkOpen && (() => { const hasStatus = demandBulkRows.some(row => row.status); const failedCount = demandBulkRows.filter(row => row.status === 'Failed').length; const warningCount = demandBulkRows.filter(row => !row.error && row.rateWarning).length; return <div className="work-package-modal-backdrop" role="presentation" onMouseDown={() => !demandBulkWorking && setDemandBulkOpen(false)}><div className={`work-package-modal bulk-work-package-modal${demandBulkRows.length ? ' has-preview' : ''}`} role="dialog" aria-modal="true" aria-labelledby="demand-bulk-title" onMouseDown={event => event.stopPropagation()}><div className="work-package-modal-header"><div><p className="work-package-step">Work package details</p><h2 id="demand-bulk-title">Demand Set Bulk Upload</h2></div><button type="button" className="text-button" onClick={() => setDemandBulkOpen(false)} disabled={demandBulkWorking}>Close</button></div><div className="bulk-upload-toolbar"><label className="bulk-file-drop"><span aria-hidden="true">⇧</span><strong>Upload demand Excel file</strong><small>Choose a completed demand template (.xlsx)</small><input type="file" accept=".xlsx,.xls" disabled={demandBulkWorking} onChange={event => { void parseDemandBulkFile(event.target.files?.[0]); event.target.value = '' }} /></label><a className="secondary bulk-sample-download" href="/templates/Customer_Project_Demand_Upload_Template_Rev7.xlsx" download="Customer_Project_Demand_Upload_Template_Rev7.xlsx" onClick={event => { event.preventDefault(); void downloadSampleTemplate('/templates/Customer_Project_Demand_Upload_Template_Rev7.xlsx', 'Customer_Project_Demand_Upload_Template_Rev7.xlsx') }}>↓ Download sample Excel template</a></div><div className="bulk-preview-heading demand-bulk-target"><strong>Multiple work packages supported</strong><span>Each row is posted to the Work Package ID in column J. Display names, SAP codes, and SAP cost/revenue rates are resolved automatically.</span></div>{demandBulkRows.length > 0 && <><div className="bulk-preview-heading"><strong>{hasStatus ? 'Results' : 'Preview'} ({demandBulkRows.length} rows)</strong><span>{hasStatus ? `${demandBulkRows.filter(row => row.status === 'Success').length} saved to SAP · ${failedCount} failed · ${demandBulkRows.filter(row => row.status === 'Unknown').length} need verification` : demandRatesLoading ? 'Looking up SAP cost and revenue rates...' : warningCount > 0 ? `${warningCount} row(s) have missing SAP rates (defaulted to 0). Only the “Upload Data” sheet is posted.` : 'Only the “Upload Data” sheet is posted. Failed rows from a result workbook can be uploaded again.'}</span></div><div className="bulk-preview-table demand-bulk-preview-table"><table><thead><tr><th>Work Package ID</th><th>Work Package Name</th><th>Demand Type</th><th>Resource / Expense Type</th><th>Delivery Organization</th><th>Work Item</th><th>Planned Effort</th><th>Billing Category</th><th>Quantity</th><th>Cost</th><th>Revenue</th>{hasStatus ? <><th>Status</th><th>Reason</th></> : <th>Validation</th>}</tr></thead><tbody>{demandBulkRows.map((row, index) => <tr key={`${row.sourceRow}-${index}`}><td>{row.workPackageId || '—'}</td><td>{row.workPackageName || '—'}</td><td>{row.demandType || '—'}</td><td>{row.resourceDisplay || row.resourceId || '—'}</td><td>{row.deliveryOrgDisplay || row.deliveryServiceOrg || '—'}</td><td>{row.workItem || '—'}</td><td>{row.plannedEffort || '—'}</td><td>{row.billingControlCategory || '—'}</td><td>{row.quantity || '—'}</td><td>{row.expenseCost || '—'}</td><td>{row.expenseRevenue || '—'}</td>{hasStatus ? <><td className={`bulk-result-status ${(row.status || '').toLowerCase()}`}>{row.status || '—'}</td><td className="bulk-result-reason">{row.reason || '—'}</td></> : <td className={row.error ? 'invalid' : row.rateWarning ? 'warning' : 'valid'}>{row.error || row.rateWarning || (demandRatesLoading && row.type !== 'expense' ? 'Checking SAP rates...' : 'Ready')}</td>}</tr>)}</tbody></table></div>{demandBulkWorking && <div className="bulk-progress" role="status"><div className="bulk-progress-label"><strong>Posting demand records</strong><span>{demandBulkProgress}%</span></div><div className="bulk-progress-track"><span style={{ width: `${demandBulkProgress}%` }} /></div></div>}</>}<div className="form-actions"><button type="button" className="secondary" onClick={() => setDemandBulkOpen(false)} disabled={demandBulkWorking}>Cancel</button>{demandBulkRows.length > 0 && <><button type="button" className="secondary" onClick={() => downloadDemandBulkResult()} disabled={demandBulkWorking || !hasStatus}>Download results</button><button type="button" className="primary" onClick={() => void submitDemandBulk()} disabled={demandBulkWorking || demandRatesLoading || demandBulkRows.some(row => row.error) || (hasStatus && failedCount === 0)}>{demandBulkWorking ? 'Posting...' : demandRatesLoading ? 'Loading SAP rates...' : hasStatus ? 'Retry failed demands' : 'Create demands'}</button></>}</div></div></div> })()}
     {workItemTarget && <WorkItemAssignmentModal title={`Work Items: ${workItemTarget.name}`} options={budgetSummaries[workItemTarget.id]?.availableWorkItems || budgetSummaries[workItemTarget.id]?.workItems || []} selected={workItemSelection} search={workItemSearch} onSearch={setWorkItemSearch} onToggle={code => setWorkItemSelection(current => current.includes(code) ? current.filter(value => value !== code) : [...current, code])} onToggleAll={codes => setWorkItemSelection(codes)} onCancel={() => { if (!savingWorkItemAssignment) setWorkItemTarget(null) }} onApply={applyWorkItemSelection} saving={savingWorkItemAssignment} />}
     {copyOpen && <WorkPackageCopyModal form={copyForm} options={copyOptions} submitting={copying} projectStartDate={projectStartDate} projectEndDate={projectEndDate} onFormChange={(key, value) => setCopyForm(current => ({ ...current, [key]: value }))} onOptionChange={(key, value) => setCopyOptions(current => ({ ...current, [key]: value }))} onClose={() => setCopyOpen(false)} onSubmit={() => void copySelectedWorkPackage()} />}
     {createOpen && <WorkPackageModal form={form} submitting={submitting} projectStartDate={projectStartDate} projectEndDate={projectEndDate} serviceUnits={serviceUnits} onClose={() => setCreateOpen(false)} onChange={update} onSubmit={submit} />}

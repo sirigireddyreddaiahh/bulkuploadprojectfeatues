@@ -7,6 +7,7 @@ import { DataTable } from '../components/tables/DataTable'
 import { SettingsIcon } from '../components/SettingsIcon'
 import { projectService, type CreateDemandRequest as DemandRequest, type Option, type SapDemandDeleteKey, type WorkPackageDemandDetailsResponse } from '../services/projectService'
 import type { SelectedWorkPackage } from './ProjectWorkspace'
+import { buildRateLookupWarnings } from '../utils/demandRateUtils'
 import './ProjectWorkspace.css'
 
 type RevenueRateDraft = { amount: string; currency: string }
@@ -362,6 +363,10 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   const [saving, setSaving] = useState(false)
   const [recalculating, setRecalculating] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [pendingRateLookups, setPendingRateLookups] = useState(0)
+  const pendingRateLookupsRef = useRef(0)
+  const beginRateLookup = () => { pendingRateLookupsRef.current += 1; setPendingRateLookups(pendingRateLookupsRef.current) }
+  const endRateLookup = () => { pendingRateLookupsRef.current = Math.max(0, pendingRateLookupsRef.current - 1); setPendingRateLookups(pendingRateLookupsRef.current) }
   const [description, setDescription] = useState(selectedWorkPackage?.description || '')
   const [originalDescription, setOriginalDescription] = useState(selectedWorkPackage?.description || '')
   const [editSnapshot, setEditSnapshot] = useState<Record<DemandType, CreateDemandRequest[]> | null>(null)
@@ -416,44 +421,68 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       .finally(() => { if (!cancelled) setExchangeRatesLoading(false) })
     return () => { cancelled = true }
   }, [exchangeRateRequestKeyValue, projectCurrency])
-  const created = async (item: CreateDemandRequest) => {
+  const created = async (item: CreateDemandRequest, options?: { suppressWarning?: boolean }): Promise<{ warnings: string[] }> => {
     const rowId = `pending-create-${Date.now()}-${Math.random().toString(36).slice(2)}`
     let prepared = item.type === 'team' ? withDefaultBillingCategory(item) : item
+    const warnings: string[] = []
     if ((prepared.type === 'team' || prepared.type === 'additional') && prepared.resourceId && prepared.deliveryServiceOrg && selectedWorkPackage) {
-      const costLookup = projectService.getDemandCostRate({
-        projectId: selectedWorkPackage.projectId,
-        workPackageId: selectedWorkPackage.id,
-        wbsElementExternalID: selectedWorkPackage.wbsElementExternalID,
-        workItem: prepared.workitem,
-        activityType: prepared.resourceId,
-        deliveryServiceOrg: prepared.deliveryServiceOrg,
-        companyCode: selectedWorkPackage.companyCode,
-      })
-      const revenueLookup = prepared.type === 'team' && !isBillable(prepared)
-        ? Promise.resolve(null)
-        : projectService.recalculateDemandRevenueRates({
+      beginRateLookup()
+      try {
+        const billable = prepared.type !== 'team' || isBillable(prepared)
+        const costLookup = projectService.getDemandCostRate({
           projectId: selectedWorkPackage.projectId,
-          customer: selectedWorkPackage.customerCode || '',
-          salesOrganization: '1000',
-          rows: [{ type: prepared.type, material: prepared.resourceId, deliveryServiceOrg: prepared.deliveryServiceOrg || '', workItem: prepared.workitem || '', workPackage: selectedWorkPackage.id }],
+          workPackageId: selectedWorkPackage.id,
+          wbsElementExternalID: selectedWorkPackage.wbsElementExternalID,
+          workItem: prepared.workitem,
+          activityType: prepared.resourceId,
+          deliveryServiceOrg: prepared.deliveryServiceOrg,
+          companyCode: selectedWorkPackage.companyCode,
         })
-      const [costResult, revenueResult] = await Promise.allSettled([costLookup, revenueLookup])
-      if (costResult.status === 'fulfilled' && costResult.value?.costPerHour != null) {
-        const costRate = costResult.value
-        prepared = { ...prepared, costPerHour: String(costRate.costPerHour), costCurrency: costRate.currency || prepared.costCurrency || prepared.currency, expenseCost: String(Number(costRate.costPerHour) * Number(prepared.effort || 0)) }
-      } else if (costResult.status === 'rejected') {
-        console.warn('Demand cost rate lookup failed', costResult.reason)
-      }
-      if (prepared.type === 'team' && !isBillable(prepared)) {
-        prepared = { ...prepared, revenuePerHour: '0', revenueCurrency: prepared.revenueCurrency || prepared.currency, expenseRevenue: '0' }
-      } else if (revenueResult.status === 'fulfilled' && revenueResult.value) {
-        const revenueRate = revenueResult.value.rates[0]
-        if (revenueRate) {
-          const revenuePerHour = String(revenueRate.rate)
-          prepared = { ...prepared, revenuePerHour, revenueCurrency: revenueRate.currency || prepared.revenueCurrency || prepared.currency, expenseRevenue: String(revenueRate.rate * numeric(prepared.effort)) }
+        const revenueLookup = prepared.type === 'team' && !billable
+          ? Promise.resolve(null)
+          : projectService.recalculateDemandRevenueRates({
+            projectId: selectedWorkPackage.projectId,
+            customer: selectedWorkPackage.customerCode || '',
+            salesOrganization: '1000',
+            rows: [{ type: prepared.type, material: prepared.resourceId, deliveryServiceOrg: prepared.deliveryServiceOrg || '', workItem: prepared.workitem || '', workPackage: selectedWorkPackage.id }],
+          })
+        const [costResult, revenueResult] = await Promise.allSettled([costLookup, revenueLookup])
+        let costStatus: 'found' | 'missing' | 'failed' = 'missing'
+        if (costResult.status === 'fulfilled' && costResult.value?.costPerHour != null && Number.isFinite(Number(costResult.value.costPerHour)) && Number(costResult.value.costPerHour) > 0) {
+          const costRate = costResult.value
+          costStatus = 'found'
+          prepared = { ...prepared, costPerHour: String(costRate.costPerHour), costCurrency: costRate.currency || prepared.costCurrency || prepared.currency, expenseCost: String(Number(costRate.costPerHour) * Number(prepared.effort || 0)) }
+        } else if (costResult.status === 'rejected') {
+          costStatus = 'failed'
+          console.warn('Demand cost rate lookup failed', costResult.reason)
         }
-      } else if (revenueResult.status === 'rejected') {
-        console.warn('Demand revenue rate lookup failed', revenueResult.reason)
+        let revenueStatus: 'found' | 'missing' | 'failed' | 'not_applicable' = 'not_applicable'
+        if (prepared.type === 'team' && !billable) {
+          prepared = { ...prepared, revenuePerHour: '0', revenueCurrency: prepared.revenueCurrency || prepared.currency, expenseRevenue: '0' }
+        } else if (revenueResult.status === 'fulfilled' && revenueResult.value) {
+          const revenueRate = revenueResult.value.rates[0]
+          if (revenueRate) {
+            revenueStatus = 'found'
+            const revenuePerHour = String(revenueRate.rate)
+            prepared = { ...prepared, revenuePerHour, revenueCurrency: revenueRate.currency || prepared.revenueCurrency || prepared.currency, expenseRevenue: String(revenueRate.rate * numeric(prepared.effort)) }
+          } else {
+            revenueStatus = 'missing'
+          }
+        } else if (revenueResult.status === 'rejected') {
+          revenueStatus = 'failed'
+          console.warn('Demand revenue rate lookup failed', revenueResult.reason)
+        }
+        const label = prepared.roleName || prepared.resourceId
+        warnings.push(...buildRateLookupWarnings({
+          label,
+          deliveryOrg: prepared.deliveryServiceOrg,
+          type: prepared.type,
+          billable,
+          costStatus,
+          revenueStatus,
+        }))
+      } finally {
+        endRateLookup()
       }
     }
     const savedItem = withDefaultBillingCategory({ ...prepared, resourceDemandId: rowId })
@@ -461,6 +490,10 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       const next = [...current[item.type], savedItem]
       return { ...current, [item.type]: next }
     })
+    if (warnings.length && !options?.suppressWarning) {
+      onMessage({ type: 'warning', title: 'SAP rate warning', message: warnings.join(' ') })
+    }
+    return { warnings }
   }
   const updateDemand = (type: DemandType, index: number, item: CreateDemandRequest) => setItems(current => {
     const next = current[type].map((existing, itemIndex) => itemIndex === index ? item : existing)
@@ -482,12 +515,15 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 			? { ...item, costPerHour: '', costCurrency: '', expenseCost: '0' }
 			: item)
 		setItems(current => ({ ...current, [type]: refreshedItems }))
+		if (!changed.length) return
+		beginRateLookup()
 		void Promise.all(changed.map(async ({ item, index }) => {
 			const activityType = String(item.resourceId || '').trim()
 			const deliveryServiceOrg = String(item.deliveryServiceOrg || '').trim()
 			const companyCode = String(selectedWorkPackage.companyCode || '').trim()
-			if (!activityType || !deliveryServiceOrg) return
+			if (!activityType || !deliveryServiceOrg) return [] as string[]
 			try {
+				const billable = type !== 'team' || isBillable(item)
 				const [costResult, revenueResult] = await Promise.allSettled([
 					projectService.getDemandCostRate({
 						projectId: selectedWorkPackage.projectId,
@@ -498,7 +534,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 						deliveryServiceOrg,
 						companyCode,
 					}),
-					type === 'team' && !isBillable(item)
+					type === 'team' && !billable
 						? Promise.resolve(null)
 						: projectService.recalculateDemandRevenueRates({
 							projectId: selectedWorkPackage.projectId,
@@ -507,6 +543,14 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 							rows: [{ type, material: activityType, deliveryServiceOrg, workItem: item.workitem || '', workPackage: selectedWorkPackage.id }],
 						}),
 				])
+				const costStatus: 'found' | 'missing' | 'failed' = costResult.status === 'rejected'
+					? 'failed'
+					: costResult.value?.costPerHour != null && Number(costResult.value.costPerHour) > 0 ? 'found' : 'missing'
+				const revenueStatus: 'found' | 'missing' | 'failed' | 'not_applicable' = type === 'team' && !billable
+					? 'not_applicable'
+					: revenueResult.status === 'rejected'
+						? 'failed'
+						: revenueResult.value?.rates?.[0] ? 'found' : 'missing'
 				setItems(current => {
 					const currentItem = current[type][index]
 					if (!currentItem || currentItem.resourceId !== item.resourceId || currentItem.deliveryServiceOrg !== item.deliveryServiceOrg || currentItem.workitem !== item.workitem) return current
@@ -518,7 +562,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 							? { ...refreshedItem, costPerHour: '', costCurrency: '', expenseCost: '0' }
 							: { ...refreshedItem, costPerHour: String(rate.costPerHour), costCurrency: rate.currency || refreshedItem.costCurrency || refreshedItem.currency, expenseCost: String(Number(rate.costPerHour) * numeric(refreshedItem.effort)) }
 					}
-					if (type === 'team' && !isBillable(item)) {
+					if (type === 'team' && !billable) {
 						refreshedItem = { ...refreshedItem, revenuePerHour: '0', expenseRevenue: '0' }
 					} else if (revenueResult.status === 'fulfilled') {
 						const rate = revenueResult.value?.rates[0]
@@ -527,10 +571,26 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 					sectionItems[index] = refreshedItem
 					return { ...current, [type]: sectionItems }
 				})
+				return buildRateLookupWarnings({
+					label: item.roleName || activityType,
+					deliveryOrg: deliveryServiceOrg,
+					type,
+					billable,
+					costStatus,
+					revenueStatus,
+				})
 			} catch (error) {
 				console.warn('SAP demand cost-rate refresh failed', error)
+				return [`SAP rate lookup failed for ${item.roleName || activityType} (${deliveryServiceOrg}); values defaulted to 0.`]
 			}
-		}))
+		})).then(results => {
+			const warnings = [...new Set(results.flat())]
+			if (warnings.length) {
+				onMessage({ type: 'warning', title: 'SAP rate warning', message: warnings.join(' ') })
+			}
+		}).finally(() => {
+			endRateLookup()
+		})
 	}
   useEffect(() => {
     projectService.getMasterData().then(data => { setDeliveryOrganizations(data.orgIds || []); setTeamRoles(data.teamRoles || []); setAdditionalResourceTypes(data.additionalResourceTypes || []); setExpenseTypes(data.expenseTypes || []); setServiceUnits(data.serviceUnits || []) }).catch(() => { setDeliveryOrganizations([]); setTeamRoles([]); setAdditionalResourceTypes([]); setExpenseTypes([]); setServiceUnits([]) })
@@ -784,6 +844,10 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   const saveEditing = async (): Promise<boolean> => {
     const workPackage = selectedWorkPackage || draftWorkPackage
     if (!editSnapshot || !workPackage) return false
+    if (pendingRateLookupsRef.current > 0) {
+      onMessage({ type: 'warning', title: 'Rates still loading', message: 'Please wait until SAP cost and revenue rate lookups finish before saving.' })
+      return false
+    }
     const editableFields: Array<keyof CreateDemandRequest> = ['resourceId', 'roleName', 'deliveryServiceOrg', 'workitem', 'effort', 'skills', 'expenseRevenue', 'expenseCost', 'billingControlCategory']
     const originalFor = (item: CreateDemandRequest, type: DemandType) => {
       if (item.resourceDemandId?.split('|').some(id => id.startsWith('pending-create-'))) return undefined
@@ -948,17 +1012,22 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
         }
       }
       finishSuccessfulSave()
-      const rolesWithoutCostRates = items.team
-        .filter(item => !Number.isFinite(numeric(item.costPerHour)) || numeric(item.costPerHour) <= 0)
-        .map(roleNameFor)
-      if (rolesWithoutCostRates.length) {
+      const itemsWithoutCostRates = [
+        ...items.team
+          .filter(item => !Number.isFinite(numeric(item.costPerHour)) || numeric(item.costPerHour) <= 0)
+          .map(roleNameFor),
+        ...items.additional
+          .filter(item => !Number.isFinite(numeric(item.costPerHour)) || numeric(item.costPerHour) <= 0)
+          .map(item => additionalResourceTypes.find(option => option.code === item.resourceId)?.name || item.roleName || item.resourceId || 'Additional Resource'),
+      ]
+      if (itemsWithoutCostRates.length) {
         // The workspace save coordinator shows its success notice after this
         // callback returns, so queue the rate warning to appear immediately
         // after that notice is set.
         window.setTimeout(() => onMessage({
           type: 'warning',
           title: 'Cost rate missing',
-          message: `There are no cost rates for ${[...new Set(rolesWithoutCostRates)].join(', ')}.`,
+          message: `There are no cost rates for ${[...new Set(itemsWithoutCostRates)].join(', ')}.`,
         }), 0)
       }
       return true
@@ -974,8 +1043,13 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   saveEditingRef.current = saveEditing
   const selectedService = serviceUnits.find(unit => unit.code === serviceUnitId)
   const serviceName = selectedService?.name || serviceDetails?.service || serviceUnitId || '-'
-  return <><div className="breadcrumb">Project Management / Work Package Detail</div><div className="work-package-summary"><div className="work-package-summary-title"><h1>{selectedWorkPackage.name || 'Work Package Details'} <span>({selectedWorkPackage.id})</span></h1><strong className={margin != null && margin < 0 ? 'negative' : ''}>{margin == null ? 'N/A' : formatPercent(margin)} <small>Margin (Planned)</small></strong></div><div className="work-package-summary-metrics"><span>Duration: <b>{selectedWorkPackage.startDate || '-'} - {selectedWorkPackage.endDate || '-'}</b></span><span>Effort (Planned): <b>{formatNumber(plannedEffort)} h</b></span><span>Cost (Planned): <b>{formatCurrencyTotals(costTotals, currency)}</b></span><span>Revenue (Planned): <b>{formatCurrencyTotals(revenueTotals, currency)}</b></span></div><div className="work-package-project-stage">Project Stage: <b>{selectedWorkPackage.projectStage || '-'}</b></div></div>{exchangeRatesLoading && <div className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading currency rates from SAP...</span></div>}<div className="work-package-detail-navigation"><span>{selectedWorkPackage.type === 'resource' ? 'Resource Based (Time)' : 'Service Based (Unit)'}</span></div>{loadError && <div className="card work-package-load-error">{loadError}</div>}<section className="card work-package-information"><div className="card-header"><h2>Information</h2></div><div className="work-package-information-fields"><div className="work-package-description-field"><label htmlFor="work-package-description">Description:</label>{editing ? <textarea id="work-package-description" value={description} maxLength={100000} onChange={event => setDescription(event.target.value)} /> : <div id="work-package-description" className="work-package-description-value">{description || '-'}</div>}{editing && <small>{100000 - description.length} characters remaining</small>}</div><div className="work-package-bulk-action"><button className="secondary" type="button" onClick={() => setBulkMenuOpen(open => !open)}>Bulk upload</button>{bulkMenuOpen && <div className="work-package-bulk-menu" role="menu"><button type="button" role="menuitem" onClick={() => { setBulkType('team'); setBulkMenuOpen(false) }}>Team</button><button type="button" role="menuitem" onClick={() => { setBulkType('additional'); setBulkMenuOpen(false) }}>Additional Resources</button><button type="button" role="menuitem" onClick={() => { setBulkType('expense'); setBulkMenuOpen(false) }}>Expenses</button></div>}</div></div></section>{selectedWorkPackage.type === 'service' && <section className="card service-details-section"><div className="card-header"><h2>Service Details</h2></div><div className="service-details-grid"><div><span>Service:</span>{editing && serviceAndQuantityEditable ? <select aria-label="Service" value={serviceUnitId} onChange={event => setServiceUnitId(event.target.value)} disabled={loading || saving}><option value="">Select service</option>{serviceUnitId && !serviceUnits.some(unit => unit.code === serviceUnitId) && <option value={serviceUnitId}>{serviceName}</option>}{serviceUnits.map(unit => <option key={unit.code} value={unit.code}>{unit.name}</option>)}</select> : <strong>{loading ? 'Loading...' : serviceName}</strong>}</div><div><span>Quantity:</span>{editing && quantityEditable ? <><input aria-label="Quantity" type="number" min="0" step="any" value={serviceQuantity} onChange={event => setServiceQuantity(event.target.value)} disabled={loading || saving} /><small>{serviceDetails?.unit || ''}</small></> : <strong>{loading ? 'Loading...' : (serviceQuantity || serviceDetails?.quantity || '-')} <small>{serviceDetails?.unit || ''}</small></strong>}</div><div><span>Revenue:</span><strong>{loading ? 'Loading...' : serviceDetails?.revenue != null ? formatPlannedConvertedMoney(numeric(serviceDetails.revenue), serviceDetails.currency || currency, currency) : '-'}</strong></div></div></section>}<RevenueExchangeRates.Provider value={{ projectCurrency, rates: exchangeRates }}><DemandSection type="team" items={items.team} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('team', nextItems)} onItemChange={(index, item) => updateDemand('team', index, item)} onCreate={() => setOpenType('team')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection type="additional" items={items.additional} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('additional', nextItems)} onItemChange={(index, item) => updateDemand('additional', index, item)} onCreate={() => setOpenType('additional')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection type="expense" items={items.expense} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} unavailable={!expensesAvailable} onItemsChange={nextItems => replaceDemands('expense', nextItems)} onItemChange={(index, item) => updateDemand('expense', index, item)} onCreate={() => setOpenType('expense')} onDelete={deleteDemandRows} deleting={deleting} /></RevenueExchangeRates.Provider><div className={`project-bottom-actions work-package-bottom-actions${saving ? ' is-saving' : ''}`}>
-    {!editing ? <button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-edit-click'))}>Edit</button> : <><button className="primary demand-recalculate-button" type="button" onClick={recalculate} disabled={saving || recalculating}>{recalculating ? 'Recalculating...' : 'Recalculate'}</button><button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-save-click'))} disabled={saving || recalculating}>{saving ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelEditing} disabled={saving || recalculating}>Cancel</button></>}</div>{openType && <DemandModal type={openType} workPackage={selectedWorkPackage} workItems={workItems} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} onClose={() => setOpenType(null)} onCreated={created} onMessage={onMessage} />}{bulkType && <DemandBulkModal type={bulkType} onClose={() => setBulkType(null)} onMessage={onMessage} onCreated={created} />}</>
+  const openBulkUpload = (type: DemandType) => {
+    if (!editingRef.current) window.dispatchEvent(new Event('workspace-edit-click'))
+    setBulkType(type)
+    setBulkMenuOpen(false)
+  }
+  return <><div className="breadcrumb">Project Management / Work Package Detail</div><div className="work-package-summary"><div className="work-package-summary-title"><h1>{selectedWorkPackage.name || 'Work Package Details'} <span>({selectedWorkPackage.id})</span></h1><strong className={margin != null && margin < 0 ? 'negative' : ''}>{margin == null ? 'N/A' : formatPercent(margin)} <small>Margin (Planned)</small></strong></div><div className="work-package-summary-metrics"><span>Duration: <b>{selectedWorkPackage.startDate || '-'} - {selectedWorkPackage.endDate || '-'}</b></span><span>Effort (Planned): <b>{formatNumber(plannedEffort)} h</b></span><span>Cost (Planned): <b>{formatCurrencyTotals(costTotals, currency)}</b></span><span>Revenue (Planned): <b>{formatCurrencyTotals(revenueTotals, currency)}</b></span></div><div className="work-package-project-stage">Project Stage: <b>{selectedWorkPackage.projectStage || '-'}</b></div></div>{exchangeRatesLoading && <div className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading currency rates from SAP...</span></div>}<div className="work-package-detail-navigation"><span>{selectedWorkPackage.type === 'resource' ? 'Resource Based (Time)' : 'Service Based (Unit)'}</span></div>{loadError && <div className="card work-package-load-error">{loadError}</div>}<section className="card work-package-information"><div className="card-header"><h2>Information</h2></div><div className="work-package-information-fields"><div className="work-package-description-field"><label htmlFor="work-package-description">Description:</label>{editing ? <textarea id="work-package-description" value={description} maxLength={100000} onChange={event => setDescription(event.target.value)} /> : <div id="work-package-description" className="work-package-description-value">{description || '-'}</div>}{editing && <small>{100000 - description.length} characters remaining</small>}</div><div className="work-package-bulk-action"><button className="secondary" type="button" disabled={loading || saving} onClick={() => setBulkMenuOpen(open => !open)}>Bulk upload</button>{bulkMenuOpen && <div className="work-package-bulk-menu" role="menu"><button type="button" role="menuitem" onClick={() => openBulkUpload('team')}>Team</button><button type="button" role="menuitem" onClick={() => openBulkUpload('additional')}>Additional Resources</button><button type="button" role="menuitem" onClick={() => openBulkUpload('expense')}>Expenses</button></div>}</div></div></section>{selectedWorkPackage.type === 'service' && <section className="card service-details-section"><div className="card-header"><h2>Service Details</h2></div><div className="service-details-grid"><div><span>Service:</span>{editing && serviceAndQuantityEditable ? <select aria-label="Service" value={serviceUnitId} onChange={event => setServiceUnitId(event.target.value)} disabled={loading || saving}><option value="">Select service</option>{serviceUnitId && !serviceUnits.some(unit => unit.code === serviceUnitId) && <option value={serviceUnitId}>{serviceName}</option>}{serviceUnits.map(unit => <option key={unit.code} value={unit.code}>{unit.name}</option>)}</select> : <strong>{loading ? 'Loading...' : serviceName}</strong>}</div><div><span>Quantity:</span>{editing && quantityEditable ? <><input aria-label="Quantity" type="number" min="0" step="any" value={serviceQuantity} onChange={event => setServiceQuantity(event.target.value)} disabled={loading || saving} /><small>{serviceDetails?.unit || ''}</small></> : <strong>{loading ? 'Loading...' : (serviceQuantity || serviceDetails?.quantity || '-')} <small>{serviceDetails?.unit || ''}</small></strong>}</div><div><span>Revenue:</span><strong>{loading ? 'Loading...' : serviceDetails?.revenue != null ? formatPlannedConvertedMoney(numeric(serviceDetails.revenue), serviceDetails.currency || currency, currency) : '-'}</strong></div></div></section>}<RevenueExchangeRates.Provider value={{ projectCurrency, rates: exchangeRates }}><DemandSection type="team" items={items.team} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('team', nextItems)} onItemChange={(index, item) => updateDemand('team', index, item)} onCreate={() => setOpenType('team')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection type="additional" items={items.additional} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('additional', nextItems)} onItemChange={(index, item) => updateDemand('additional', index, item)} onCreate={() => setOpenType('additional')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection type="expense" items={items.expense} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} unavailable={!expensesAvailable} onItemsChange={nextItems => replaceDemands('expense', nextItems)} onItemChange={(index, item) => updateDemand('expense', index, item)} onCreate={() => setOpenType('expense')} onDelete={deleteDemandRows} deleting={deleting} /></RevenueExchangeRates.Provider><div className={`project-bottom-actions work-package-bottom-actions${saving ? ' is-saving' : ''}`}>
+    {!editing ? <button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-edit-click'))}>Edit</button> : <><button className="primary demand-recalculate-button" type="button" onClick={recalculate} disabled={saving || recalculating || pendingRateLookups > 0}>{recalculating ? 'Recalculating...' : 'Recalculate'}</button><button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-save-click'))} disabled={saving || recalculating || pendingRateLookups > 0}>{saving ? 'Saving...' : pendingRateLookups > 0 ? 'Loading rates...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelEditing} disabled={saving || recalculating}>Cancel</button></>}</div>{openType && <DemandModal type={openType} workPackage={selectedWorkPackage} workItems={workItems} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} onClose={() => setOpenType(null)} onCreated={created} onMessage={onMessage} />}{bulkType && <DemandBulkModal type={bulkType} onClose={() => setBulkType(null)} onMessage={onMessage} onCreated={created} />}</>
 }
 
 function DemandSection({ type, items, loading, editing, executionMode, deliveryOrganizations, teamRoles, additionalResourceTypes, expenseTypes, workItems, unavailable = false, deleting, onItemsChange, onItemChange, onCreate, onDelete }: { type: DemandType; items: CreateDemandRequest[]; loading: boolean; editing: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; additionalResourceTypes: Option[]; expenseTypes: Option[]; workItems: WorkPackageDemandDetailsResponse['workItems']; unavailable?: boolean; deleting: boolean; onItemsChange: (items: CreateDemandRequest[]) => void; onItemChange: (index: number, item: CreateDemandRequest) => void; onCreate: () => void; onDelete: (type: DemandType, items: CreateDemandRequest[]) => void }) {
@@ -1291,7 +1365,7 @@ function formatCurrencyTotals(totals: Array<{ currency: string; amount: number }
 function formatNumber(value: number) { return value.toLocaleString(undefined, { maximumFractionDigits: 3 }) }
 function formatPercent(value: number) { return `${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}%` }
 function formatRowMargin(cost?: string, revenue?: string, costCurrency?: string, revenueCurrency?: string) { const currenciesDiffer = costCurrency && revenueCurrency && costCurrency !== revenueCurrency; const value = currenciesDiffer ? 'N/A' : numeric(revenue) > 0 ? formatPercent(calculatedMargin(cost, revenue)) : 'N/A'; return <span className="sap-row-margin">{value}</span> }
-function DemandModal({ type, workPackage, workItems, deliveryOrganizations, teamRoles, additionalResourceTypes, expenseTypes, onClose, onCreated, onMessage }: { type: DemandType; workPackage: SelectedWorkPackage | null; workItems: WorkPackageDemandDetailsResponse['workItems']; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; additionalResourceTypes: Option[]; expenseTypes: Option[]; onClose: () => void; onCreated: (item: CreateDemandRequest) => Promise<void>; onMessage: (state: DialogState) => void }) {
+function DemandModal({ type, workPackage, workItems, deliveryOrganizations, teamRoles, additionalResourceTypes, expenseTypes, onClose, onCreated, onMessage }: { type: DemandType; workPackage: SelectedWorkPackage | null; workItems: WorkPackageDemandDetailsResponse['workItems']; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; additionalResourceTypes: Option[]; expenseTypes: Option[]; onClose: () => void; onCreated: (item: CreateDemandRequest, options?: { suppressWarning?: boolean }) => Promise<{ warnings: string[] } | void>; onMessage: (state: DialogState) => void }) {
   const [form, setForm] = useState(blank(type, workPackage)); const set = <K extends keyof CreateDemandRequest>(key: K, value: CreateDemandRequest[K]) => setForm(current => ({ ...current, [key]: value }))
   const [working, setWorking] = useState(false)
   const availableTeamRoles = teamRoles.length ? teamRoles : Object.entries(roleNames).map(([code, name]) => ({ code, name }))
@@ -1334,14 +1408,57 @@ function DemandModal({ type, workPackage, workItems, deliveryOrganizations, team
     </div><div className="form-actions">{working && <div className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Fetching demand rates from SAP...</span></div>}<button className="secondary" type="button" onClick={onClose} disabled={working}>Cancel</button><button className="primary" type="button" onClick={save} disabled={working}>{working ? 'Adding...' : 'Add'}</button></div></div></div>
 }
 
-function DemandBulkModal({ type, onClose, onMessage, onCreated }: { type: DemandType; onClose: () => void; onMessage: (state: DialogState) => void; onCreated: (item: CreateDemandRequest) => void }) {
-  const [rows, setRows] = useState<CreateDemandRequest[]>([]); const [results, setResults] = useState(''); const [working, setWorking] = useState(false)
+function DemandBulkModal({ type, onClose, onMessage, onCreated }: { type: DemandType; onClose: () => void; onMessage: (state: DialogState) => void; onCreated: (item: CreateDemandRequest, options?: { suppressWarning?: boolean }) => Promise<{ warnings: string[] } | void> }) {
+  const [rows, setRows] = useState<CreateDemandRequest[]>([]); const [results, setResults] = useState(''); const [working, setWorking] = useState(false); const [progress, setProgress] = useState({ done: 0, total: 0 })
   const headers = ['ProjectID', 'WorkPackageID', 'WorkPackageName', 'ResourceId', 'Effort', 'Skills', 'DelvryServOrg', 'ExpenseRevenue', 'BillingControlCategory', 'Workitem', 'ExpenseCost']
   const template = () => { const row = type === 'team' ? ['6304499','6304499.1.2','Project Manager Advisory','T002','100','Hive, Hadoop','IN101','1','NON_BILL','',''] : type === 'additional' ? ['6304499','6304499.1.2','Project Manager Advisory','P001','100','','IN101','','','Z001',''] : ['6304499','6304499.1.2','Project Manager Advisory','E002','','','','','','','1000']; const sheet = XLSX.utils.aoa_to_sheet([headers, row]); sheet['!cols'] = headers.map(() => ({ wch: 20 })); const book = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book, sheet, labels[type]); XLSX.writeFile(book, `${type}-demand-sample-template.xlsx`) }
   const upload = async (file?: File) => { if (!file) return; const book = XLSX.read(await file.arrayBuffer(), { type: 'array' }); const values = XLSX.utils.sheet_to_json<Array<string | number>>(book.Sheets[book.SheetNames[0]], { header: 1, defval: '' }); setRows(values.slice(1).filter(r => r.some(v => String(v).trim())).map(v => ({ projectId: String(v[0]), workPackageId: String(v[1]), workPackageName: String(v[2]), type, resourceId: String(v[3]), effort: String(v[4]), skills: String(v[5]), deliveryServiceOrg: String(v[6]), expenseRevenue: String(v[7]), billingControlCategory: String(v[8]), workitem: String(v[9]), expenseCost: String(v[10]) }))) }
-  const create = () => { setWorking(true); const output = ['Serial,Project ID,Work Package ID,Resource ID,Status,Reason']; rows.forEach((row, index) => { onCreated(row); output.push(`${index + 1},${row.projectId},${row.workPackageId},${row.resourceId},Pending Save,`) }); setResults(output.join('\n')); setWorking(false); onMessage({ type: 'info', title: 'Rows added', message: `${rows.length} row(s) were added to the work package. Select Save to create them in SAP.` }) }
-  if (results) return <div className="work-package-modal-backdrop"><div className="work-package-modal bulk-upload-modal"><h2>Rows added</h2><p className="bulk-upload-note">Rows are waiting to be saved. Select Save on the work package screen to create them in SAP.</p><div className="form-actions"><button className="secondary" onClick={onClose}>Done</button><button className="primary" onClick={() => downloadCsv(`${type}-demand-results.csv`, results)}>Download results</button></div></div></div>
-  return <div className="work-package-modal-backdrop"><div className="work-package-modal bulk-upload-modal"><div className="work-package-modal-header"><div><p className="work-package-step">Bulk {labels[type]} upload</p><h2>Upload {labels[type]}</h2></div><button className="text-button" onClick={onClose}>Close</button></div><div className="bulk-upload-actions"><label className="primary">Upload Excel File<input type="file" accept=".xlsx,.xls" onChange={e => upload(e.target.files?.[0])} /></label><button className="text-button" onClick={template}>Download Sample Excel Template</button></div>{rows.length > 0 && <><p className="bulk-upload-count">{rows.length} row(s) ready to add.</p><div className="bulk-preview"><DataTable headers={['#','Project ID','Work Package ID','Resource ID']}>{rows.map((r,i)=><tr key={i}><td>{i+1}</td><td>{r.projectId}</td><td>{r.workPackageId}</td><td>{r.resourceId}</td></tr>)}</DataTable></div></>}<div className="form-actions"><button className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={!rows.length || working} onClick={create}>{working ? 'Adding...' : 'Add rows'}</button></div></div></div>
+  const create = async () => {
+    if (!rows.length || working) return
+    setWorking(true)
+    setProgress({ done: 0, total: rows.length })
+    const output = ['Serial,Project ID,Work Package ID,Resource ID,Status,Reason']
+    const collectedWarnings = new Set<string>()
+    const concurrency = 5
+    try {
+      let done = 0
+      for (let offset = 0; offset < rows.length; offset += concurrency) {
+        const chunk = rows.slice(offset, offset + concurrency)
+        const outcomes = await Promise.all(chunk.map(async (row, localIndex) => {
+          const serial = offset + localIndex + 1
+          try {
+            const result = await onCreated(row, { suppressWarning: true })
+            const warnings = result?.warnings || []
+            warnings.forEach(warning => collectedWarnings.add(warning))
+            const reason = warnings.join(' ').replace(/"/g, '""')
+            return `${serial},${row.projectId},${row.workPackageId},${row.resourceId},${warnings.length ? 'Pending Save (Rate Warning)' : 'Pending Save'},${reason ? `"${reason}"` : ''}`
+          } catch (error) {
+            const message = (error instanceof Error ? error.message : 'Unable to fetch SAP rates.').replace(/"/g, '""')
+            collectedWarnings.add(`Row ${serial} (${row.resourceId}): ${message}`)
+            return `${serial},${row.projectId},${row.workPackageId},${row.resourceId},Failed,"${message}"`
+          }
+        }))
+        output.push(...outcomes)
+        done += chunk.length
+        setProgress({ done, total: rows.length })
+      }
+      setResults(output.join('\n'))
+      if (collectedWarnings.size) {
+        onMessage({
+          type: 'warning',
+          title: 'Rows added with SAP rate warnings',
+          message: `${rows.length} row(s) were added after SAP rate lookup completed. Review the missing/failed rates before selecting Save.`,
+          messages: [...collectedWarnings].slice(0, 10).map(text => ({ type: 'warning', text })),
+        })
+      } else {
+        onMessage({ type: 'info', title: 'Rows added', message: `${rows.length} row(s) were added to the work package with SAP rates loaded. Select Save to create them in SAP.` })
+      }
+    } finally {
+      setWorking(false)
+    }
+  }
+  if (results) return <div className="work-package-modal-backdrop"><div className="work-package-modal bulk-upload-modal"><h2>Rows added</h2><p className="bulk-upload-note">SAP rate lookups are complete and rows are waiting to be saved. Select Save on the work package screen to create them in SAP.</p><div className="form-actions"><button className="secondary" onClick={onClose}>Done</button><button className="primary" onClick={() => downloadCsv(`${type}-demand-results.csv`, results)}>Download results</button></div></div></div>
+  return <div className="work-package-modal-backdrop"><div className="work-package-modal bulk-upload-modal"><div className="work-package-modal-header"><div><p className="work-package-step">Bulk {labels[type]} upload</p><h2>Upload {labels[type]}</h2></div><button className="text-button" onClick={onClose} disabled={working}>Close</button></div><div className="bulk-upload-actions"><label className="primary">Upload Excel File<input type="file" accept=".xlsx,.xls" disabled={working} onChange={e => upload(e.target.files?.[0])} /></label><button className="text-button" onClick={template} disabled={working}>Download Sample Excel Template</button></div>{rows.length > 0 && <><p className="bulk-upload-count">{rows.length} row(s) ready to add.</p><div className="bulk-preview"><DataTable headers={['#','Project ID','Work Package ID','Resource ID']}>{rows.map((r,i)=><tr key={i}><td>{i+1}</td><td>{r.projectId}</td><td>{r.workPackageId}</td><td>{r.resourceId}</td></tr>)}</DataTable></div></>}<div className="form-actions"><button className="secondary" onClick={onClose} disabled={working}>Cancel</button><button className="primary" disabled={!rows.length || working} onClick={() => void create()}>{working ? `Loading SAP rates (${progress.done}/${progress.total})...` : 'Add rows'}</button></div></div></div>
 }
 function apiErrorMessage(error: unknown) { if (!(error instanceof ApiError)) return 'Unable to create demand in SAP.'; const details = error.details as { errors?: Record<string, string> } | null; const validationMessages = Object.values(details?.errors || {}); return validationMessages.length ? validationMessages.join(' ') : error.message }
 function Input({ label, value, onChange, type = 'text', required = true }: { label: string; value: string; onChange: (value: string) => void; type?: string; required?: boolean }) { return <div className="field"><label>{label} {required && <span className="required">*</span>}</label><input type={type} value={value} onChange={e => onChange(e.target.value)} /></div> }

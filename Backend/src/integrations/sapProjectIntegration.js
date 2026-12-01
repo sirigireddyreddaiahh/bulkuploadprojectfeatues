@@ -1659,12 +1659,25 @@ export const sapProjectIntegration = {
 
 	async getWorkPackageResourceDemands({ workPackageId }) {
 		const safeWorkPackageId = toSafeODataString(workPackageId)
-		const query = new URLSearchParams({
-			$filter: `WorkPackage eq '${safeWorkPackageId}' and (EngagementProjectResourceType eq '0ACT' or EngagementProjectResourceType eq '0ADL' or EngagementProjectResourceType eq '0EXP')`,
-			$format: 'json',
-			$top: '500',
-		})
-		return normalizeODataCollection(await fetchJson(`${WORK_PACKAGE_ROLE_TYPES_URL}?${query.toString()}`))
+		const filter = `WorkPackage eq '${safeWorkPackageId}' and (EngagementProjectResourceType eq '0ACT' or EngagementProjectResourceType eq '0ADL' or EngagementProjectResourceType eq '0EXP')`
+		const pageSize = 1000
+		const maxPages = 50
+		const allRows = []
+		let skip = 0
+		for (let page = 0; page < maxPages; page += 1) {
+			const query = new URLSearchParams({
+				$filter: filter,
+				$format: 'json',
+				$top: String(pageSize),
+				$skip: String(skip),
+			})
+			const payload = await fetchJson(`${WORK_PACKAGE_ROLE_TYPES_URL}?${query.toString()}`)
+			const rows = normalizeODataCollection(payload)
+			allRows.push(...rows)
+			if (rows.length < pageSize) break
+			skip += rows.length
+		}
+		return allRows
 	},
 
 	async getWorkPackageWorkItems() {
