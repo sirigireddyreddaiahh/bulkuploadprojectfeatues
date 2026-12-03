@@ -350,7 +350,9 @@ export function CustomerProjectCreation({ kind, onMessage, onCancel, onCreated }
     projectService
       .getWorkforce()
       .then(response => {
-        setWorkforce(response.workforce || [])
+        const list = response.workforce || []
+        const unique = [...new Map(list.map(person => [`${person.person.trim()}|${person.personExternalId.trim()}`, person])).values()]
+        setWorkforce(unique)
       })
       .catch(() => {
         setWorkforce([])
@@ -1219,9 +1221,9 @@ export function CustomerProjectCreation({ kind, onMessage, onCancel, onCreated }
                 <span>Name</span>
                 <span>Employee ID</span>
               </div>
-              {filteredWorkforce.map(person => (
+              {filteredWorkforce.map((person, index) => (
                 <button
-                  key={`${person.person}-${person.personExternalId}`}
+                  key={`${person.person}-${person.personExternalId}-${index}`}
                   type="button"
                   className="workforce-item"
                   onClick={() => selectWorkforcePerson(person)}

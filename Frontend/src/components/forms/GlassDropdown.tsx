@@ -53,9 +53,9 @@ export function GlassDropdown({ value, options, onChange, placeholder = 'Select'
     {open && <div className={`glass-dropdown-panel ${openUpwards ? 'open-upwards' : ''}`} role="listbox">
       {searchable && <div className="glass-dropdown-search-wrap"><input className="glass-dropdown-search" placeholder={searchPlaceholder} value={search} onChange={event => setSearch(event.target.value)} /></div>}
       <div className="glass-dropdown-list">
-        {filtered.map(option => {
+        {filtered.map((option, index) => {
           const isActive = option.value === value
-          return <button key={`${option.value}-${option.label}`} type="button" className={`glass-dropdown-option ${isActive ? 'active' : ''}`} onClick={() => { onChange(option.value); setOpen(false) }}>
+          return <button key={`${option.value}-${option.label}-${index}`} type="button" className={`glass-dropdown-option ${isActive ? 'active' : ''}`} onClick={() => { onChange(option.value); setOpen(false) }}>
             <span className="glass-dropdown-option-label">{option.label}</span>
             <span className="glass-dropdown-option-check" aria-hidden="true">{isActive ? '✓' : ''}</span>
           </button>

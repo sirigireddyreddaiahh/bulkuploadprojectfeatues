@@ -74,9 +74,9 @@ function ValueHelpFilter({
         {open && (
           <div className="value-help-menu" role="listbox">
             {matches.length ? (
-              matches.map((option) => (
+              matches.map((option, index) => (
                 <button
-                  key={`${option.value}-${option.label}`}
+                  key={`${option.value}-${option.label}-${index}`}
                   type="button"
                   role="option"
                   onClick={() => {

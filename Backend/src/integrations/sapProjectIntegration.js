@@ -1423,7 +1423,11 @@ export const sapProjectIntegration = {
 		if (!project) return null
 		const safeProjectId = toSafeODataString(projectId)
 		const query = new URLSearchParams({ $filter: `ProjectID eq '${safeProjectId}'`, $top: '500' })
-		const workPackages = normalizeODataCollection(await fetchJson(`${WORK_PACKAGE_SET_URL}?${query.toString()}`))
+		let workPackages = normalizeODataCollection(await fetchJson(`${WORK_PACKAGE_SET_URL}?${query.toString()}`))
+		for (let attempt = 1; attempt <= 3 && !workPackages.length; attempt += 1) {
+			await delay(SAP_PROJECT_READY_RETRY_DELAY_MS)
+			workPackages = normalizeODataCollection(await fetchJson(`${WORK_PACKAGE_SET_URL}?${query.toString()}`))
+		}
 		return { project, workPackages }
 	},
 

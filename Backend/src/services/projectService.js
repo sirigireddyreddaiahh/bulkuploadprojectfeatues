@@ -1035,7 +1035,10 @@ function resolveOrgName(orgOptions, value) {
 export async function getWorkPackageDemandDetails({ projectId, workPackageId, workPackageName, workPackageType }) {
 	const isServiceWorkPackage = ['U', 'SERVICE'].includes(String(workPackageType || '').trim().toUpperCase())
 	const [resourceDemands, staffingRecords, masterData, workforceResponse, serviceRecords, workItemRecords] = await Promise.all([
-		sapProjectIntegration.getWorkPackageResourceDemands({ workPackageId }),
+		sapProjectIntegration.getWorkPackageResourceDemands({ workPackageId }).catch(error => {
+			console.warn(`[SAP] Unable to load resource demands for work package ${workPackageId}: ${error?.message || error}`)
+			return []
+		}),
 		sapProjectIntegration.getWorkPackageStaffingData({ workPackageId }).catch(error => {
 			console.warn(`[SAP] Unable to load staffing data for work package ${workPackageId}: ${error?.message || error}`)
 			return []
@@ -1043,7 +1046,10 @@ export async function getWorkPackageDemandDetails({ projectId, workPackageId, wo
 		getMasterData().catch(() => null),
 		getWorkforceDirectory().catch(() => ({ workforce: [] })),
 		isServiceWorkPackage
-			? sapProjectIntegration.getWorkPackageServices({ workPackageId })
+			? sapProjectIntegration.getWorkPackageServices({ workPackageId }).catch(error => {
+				console.warn(`[SAP] Unable to load services for work package ${workPackageId}: ${error?.message || error}`)
+				return []
+			})
 			: Promise.resolve([]),
 		sapProjectIntegration.getWorkPackageWorkItems().catch(error => {
 			console.warn(`[SAP] Unable to load work items for work package ${workPackageId}: ${error?.message || error}`)
@@ -1069,7 +1075,12 @@ export async function getWorkPackageDemandDetails({ projectId, workPackageId, wo
 	const workItems = allWorkItems.filter(item =>
 		String(item.projectId).trim() === String(projectId).trim() &&
 		String(item.workPackageId).trim() === String(workPackageId).trim())
-	const availableWorkItems = [...new Map(allWorkItems.filter(item => item.workItem).map(item => [item.workItem, item])).values()]
+	const defaultWorkItems = [
+		{ projectId: '', workPackageId: '', workPackageName: '', workItem: 'Z001', workItemName: 'Regular', workItemGroup: '' },
+		{ projectId: '', workPackageId: '', workPackageName: '', workItem: 'Z002', workItemName: 'Niche', workItemGroup: '' },
+		{ projectId: '', workPackageId: '', workPackageName: '', workItem: 'Z003', workItemName: 'Superniche', workItemGroup: '' },
+	]
+	const availableWorkItems = [...new Map([...allWorkItems, ...defaultWorkItems].filter(item => item.workItem).map(item => [item.workItem, item])).values()]
 	const staffingByDemand = new Map()
 	for (const record of staffingRecords) {
 		const key = JSON.stringify([
